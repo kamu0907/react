@@ -1,0 +1,289 @@
+<!doctype html>
+<html lang="ja">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>キャンプ割り勘</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f2f4ee;color:#1a3027;font:16px/1.55 system-ui,sans-serif}header{background:#193a30;color:white;padding:32px 20px 50px}header div,main{max-width:630px;margin:auto}h1{margin:0;font-size:2rem}header p{margin:6px 0 0;color:#d7e6d8}main{padding:0 14px 40px;margin-top:-26px}section{background:#fff;border:1px solid #d9e2d8;border-radius:17px;padding:17px;margin-bottom:12px}h2{font-size:1.12rem;margin:0 0 12px}.total{background:#dcebbf;display:flex;justify-content:space-between;align-items:center}.total b{font-size:1.75rem}form{margin:0}input,select,button,textarea{font:inherit;border-radius:9px;border:1px solid #9baea3;min-height:44px;padding:8px 10px;color:inherit;background:white}input:not([type=checkbox]),select,textarea{width:100%;min-width:0}button{cursor:pointer;font-weight:650}button.primary{background:#235442;color:white;border-color:#235442}button:disabled{opacity:.55;cursor:default}.row{display:flex;gap:8px;align-items:center}.row button{flex-shrink:0}.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}.full{grid-column:1/-1}.items{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}.person{background:#edf4e7;padding-left:10px;border-radius:9px;display:flex;align-items:center;gap:6px}.person button{background:transparent;border:0}.list{padding:0;margin:0;list-style:none}.list li{border-top:1px solid #e1e9e1;padding:9px 0;overflow-wrap:anywhere}.entry{display:flex;align-items:center;justify-content:space-between;gap:8px}small,.hint{font-size:.88rem;color:#4b6257}.hint{margin:8px 0}.money{white-space:nowrap}.payments b{color:#235442}fieldset{border:1px solid #c7d6ca;border-radius:9px;margin:0;padding:4px 10px 8px}fieldset label{display:inline-flex;align-items:center;gap:5px;margin-right:12px;min-height:40px}input[type=checkbox]{min-height:0;width:19px;height:19px;accent-color:#235442}#notice{margin:0;color:#8b361e}textarea{margin-top:8px}button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid #75954a;outline-offset:2px}
+</style></head>
+<body><header><div><h1>キャンプ割り勘</h1><p>立て替えをまとめて、帰る前に精算。</p></div></header>
+<main><section><h2>キャンプの共有リンク</h2><div class="row"><button id="share">リンクをコピー</button><button id="refresh">一覧を更新</button></div><p id="sync" class="hint" role="status"></p><input id="link" readonly hidden aria-label="共有リンク"></section>
+<section class="total"><span>立て替え合計</span><b id="total">¥0</b></section>
+<section><h2>参加メンバー</h2><form id="member-form" class="row"><input id="name" aria-label="メンバー名" placeholder="メンバーの名前" maxlength="30" required><button type="submit">追加</button></form><div id="people" class="items"></div></section>
+<section><h2 id="form-title">立て替えを追加</h2><form id="expense-form" class="grid">
+<label>支払った人<select id="payer" required></select></label>
+<label>金額（円）<input id="amount" type="number" inputmode="numeric" min="1" max="999999999" step="1" placeholder="3000" required></label>
+<label class="full">内容（任意）<input id="note" maxlength="80" placeholder="食材、薪、サイト代など"></label>
+<fieldset class="full"><legend>割り勘する人</legend><div id="participants"></div></fieldset>
+<div class="row full"><button class="primary" id="save" type="submit">立て替えを登録</button><button type="button" id="cancel" hidden>取消</button></div></form><p id="notice" role="status"></p></section>
+<section><h2>精算結果</h2><p class="hint" id="summary"></p><ul class="list payments" id="payments"></ul><button id="copy" type="button" disabled>精算結果をコピー</button><textarea id="copy-text" aria-label="共有用の精算結果" rows="4" readonly hidden></textarea><p id="copy-status" class="hint" role="status"></p></section>
+<section><h2>立て替え一覧</h2><ul class="list" id="expenses"></ul><p class="hint">同じ共有リンクを開いた人と入力内容が同期されます。</p></section>
+</main>
+<script>
+const backend = 'https://camp-warikan-mxl5x58v.kameyama113243.chatgpt.site';
+const match = /^#room=([a-f0-9]{32})$/.exec(location.hash);
+const room = match?.[1] ?? crypto.randomUUID().replaceAll('-', '');
+history.replaceState(null, '', '#room=' + room);
+const endpoint = backend + '/api/rooms/' + room;
+const empty = {members: [], expenses: [], nextId: 1};
+let state = structuredClone(empty);
+let confirmed = structuredClone(empty);
+let version = '';
+let busy = false;
+let ready = false;
+let editing = null;
+const $ = id => document.getElementById(id);
+const yen = value => '¥' + value.toLocaleString('ja-JP');
+const name = id => state.members.find(member => member.id === id).name;
+function node(tag, value) {
+  const element = document.createElement(tag);
+  if (value !== undefined) element.textContent = value;
+  return element;
+}
+function action(label, handler) {
+  const button = node('button', label);
+  button.type = 'button';
+  button.onclick = handler;
+  return button;
+}
+function lock(value) {
+  busy = value;
+  const enabled = ready && !busy;
+  $('member-form').inert = !enabled;
+  $('expense-form').inert = !enabled;
+  $('people').inert = !enabled;
+  $('expenses').inert = !enabled;
+  $('refresh').disabled = busy;
+}
+async function refresh() {
+  if (busy) return;
+  lock(true);
+  $('sync').textContent = '読み込み中…';
+  try {
+    const response = await fetch(endpoint, {cache: 'no-store'});
+    if (!response.ok) throw new Error('load');
+    const result = await response.json();
+    const selected = ready ? checked() : result.state.members.map(member => member.id);
+    const added = result.state.members.filter(member => !confirmed.members.some(old => old.id === member.id));
+    if (ready && editing === null) selected.push(...added.map(member => member.id));
+    state = result.state;
+    confirmed = structuredClone(state);
+    version = result.version;
+    if (editing !== null && !state.expenses.some(expense => expense.id === editing)) resetForm();
+    else choices(selected);
+    ready = true;
+    render();
+    $('sync').textContent = '最新の一覧を表示しています。';
+  } catch {
+    $('sync').textContent = '一覧を取得できませんでした。「一覧を更新」で再試行してください。';
+  } finally { lock(false); }
+}
+async function persist(onSuccess = () => {}) {
+  lock(true);
+  $('sync').textContent = '保存中…';
+  try {
+    const response = await fetch(endpoint, {
+      method: 'PUT', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({version, state})
+    });
+    if (response.status === 409) {
+      state = structuredClone(confirmed);
+      lock(false);
+      await refresh();
+      $('sync').textContent = '別の端末で更新がありました。内容を確認して、もう一度登録してください。';
+      return;
+    }
+    if (!response.ok) throw new Error('save');
+    version = (await response.json()).version;
+    confirmed = structuredClone(state);
+    onSuccess();
+    render();
+    $('sync').textContent = '共有の一覧に保存しました。';
+  } catch {
+    state = structuredClone(confirmed);
+    choices(checked());
+    render();
+    $('sync').textContent = '保存を確認できませんでした。一覧を更新してから再試行してください。';
+  } finally { lock(false); }
+}
+function calculate(members, expenses) {
+  const balances = new Map(members.map(({id}) => [id, 0]));
+  for (const {payer, amount, participants} of expenses) {
+    balances.set(payer, balances.get(payer) + amount);
+    const base = Math.floor(amount / participants.length);
+    const remainder = amount % participants.length;
+    const ordered = [...participants].sort((a,b) => Number(b === payer) - Number(a === payer) || a - b);
+    ordered.forEach((id, index) => balances.set(id, balances.get(id) - base - Number(index < remainder)));
+  }
+  const rank = (a,b) => b.left - a.left;
+  const debtors = [], creditors = [], payments = [];
+  for (const [id, balance] of balances) {
+    if (balance < 0) debtors.push({id, left: -balance});
+    if (balance > 0) creditors.push({id, left: balance});
+  }
+  debtors.sort(rank);
+  creditors.sort(rank);
+  let i = 0, j = 0;
+  while (i < debtors.length && j < creditors.length) {
+    const from = debtors[i], to = creditors[j];
+    const amount = Math.min(from.left, to.left);
+    payments.push({from: from.id, to: to.id, amount});
+    from.left -= amount;
+    to.left -= amount;
+    if (!from.left) i++;
+    if (!to.left) j++;
+  }
+  return payments;
+}
+function choices(selected = state.members.map(member => member.id), payer = $('payer').value) {
+  $('payer').replaceChildren();
+  $('participants').replaceChildren();
+  for (const member of state.members) {
+    const option = node('option', member.name);
+    option.value = member.id;
+    $('payer').append(option);
+    const input = node('input');
+    input.type = 'checkbox';
+    input.value = member.id;
+    input.checked = selected.includes(member.id);
+    const label = node('label');
+    label.append(input, member.name);
+    $('participants').append(label);
+  }
+  if ([...$('payer').options].some(option => option.value === String(payer))) $('payer').value = payer;
+  if (!state.members.length) $('participants').textContent = '先にメンバーを追加してください。';
+}
+function resetForm() {
+  editing = null;
+  $('amount').value = '';
+  $('note').value = '';
+  $('form-title').textContent = '立て替えを追加';
+  $('save').textContent = '立て替えを登録';
+  $('cancel').hidden = true;
+  $('notice').textContent = '';
+  choices();
+}
+function edit(expense) {
+  editing = expense.id;
+  $('amount').value = expense.amount;
+  $('note').value = expense.note;
+  $('form-title').textContent = '立て替えを編集';
+  $('save').textContent = '変更を保存';
+  $('cancel').hidden = false;
+  $('notice').textContent = '';
+  choices(expense.participants, expense.payer);
+  $('form-title').scrollIntoView({block: 'center'});
+}
+function render() {
+  $('save').disabled = !state.members.length;
+  $('people').replaceChildren();
+  for (const member of state.members) {
+    const person = node('span', member.name);
+    person.className = 'person';
+    const remove = action('×', () => {
+      if (state.expenses.some(expense => expense.payer === member.id || expense.participants.includes(member.id))) {
+        $('notice').textContent = member.name + 'さんを外すには、先に関連する立て替えを編集してください。';
+        return;
+      }
+      const selected = checked().filter(id => id !== member.id);
+      state.members = state.members.filter(item => item.id !== member.id);
+      choices(selected);
+      persist();
+    });
+    remove.setAttribute('aria-label', member.name + 'を削除');
+    person.append(remove);
+    $('people').append(person);
+  }
+  $('expenses').replaceChildren();
+  if (!state.expenses.length) $('expenses').append(node('li', '登録された立て替えはありません。'));
+  for (const expense of [...state.expenses].reverse()) {
+    const item = node('li'), row = node('div'), buttons = node('div');
+    row.className = 'entry';
+    buttons.className = 'row';
+    const title = node('strong', (expense.note || '立て替え') + ' · ' + yen(expense.amount));
+    buttons.append(action('編集', () => edit(expense)), action('削除', () => {
+      if (!confirm('この立て替えを削除しますか？')) return;
+      state.expenses = state.expenses.filter(item => item.id !== expense.id);
+      persist(() => { if (editing === expense.id) resetForm(); });
+    }));
+    row.append(title, buttons);
+    item.append(row, node('small', name(expense.payer) + 'が支払い ／ 対象 ' + expense.participants.map(name).join('、')));
+    $('expenses').append(item);
+  }
+  const total = state.expenses.reduce((sum, expense) => sum + expense.amount, 0);
+  $('total').textContent = yen(total);
+  const payments = calculate(state.members, state.expenses);
+  $('summary').textContent = total ? (payments.length ? '対象者で均等割り。1円の端数は支払った人を優先し、残りはメンバーの登録順で配分します。' : '追加の支払いはありません。') : '立て替えを登録すると、誰が誰へ払うか表示されます。';
+  $('payments').replaceChildren();
+  const lines = [];
+  for (const {from, to, amount} of payments) {
+    const item = node('li', name(from) + ' → ' + name(to) + '　');
+    item.append(node('b', yen(amount)));
+    $('payments').append(item);
+    lines.push(item.textContent);
+  }
+  $('copy').disabled = !total;
+  $('copy-text').hidden = true;
+  $('copy-status').textContent = '';
+  $('copy-text').value = ['キャンプ割り勘', '合計 ' + yen(total), ...(lines.length ? lines : ['追加の支払いはありません。'])].join('\n');
+}
+function checked() {
+  return [...$('participants').querySelectorAll('input:checked')].map(input => Number(input.value));
+}
+$('member-form').onsubmit = event => {
+  event.preventDefault();
+  const value = $('name').value.trim();
+  if (!value) return;
+  if (state.members.some(member => member.name === value)) {
+    $('name').setCustomValidity('同じ名前が登録されています。');
+    $('name').reportValidity();
+    return;
+  }
+  const id = state.nextId++;
+  const selected = checked();
+  state.members.push({id, name: value});
+  if (editing === null) selected.push(id);
+  persist(() => { $('name').value = ''; choices(selected); });
+};
+$('name').oninput = () => $('name').setCustomValidity('');
+$('expense-form').onsubmit = event => {
+  event.preventDefault();
+  const participants = checked();
+  if (!participants.length) {
+    $('notice').textContent = '割り勘する人を1人以上選んでください。';
+    return;
+  }
+  const payer = Number($('payer').value);
+  const amount = $('amount').valueAsNumber;
+  if (!state.members.some(member => member.id === payer) || !Number.isSafeInteger(amount) || amount < 1) return;
+  const expense = {id: editing ?? state.nextId++, payer, amount, participants, note: $('note').value.trim()};
+  if (editing === null) state.expenses.push(expense);
+  else state.expenses = state.expenses.map(item => item.id === editing ? expense : item);
+  persist(resetForm);
+};
+$('cancel').onclick = resetForm;
+$('copy').onclick = async () => {
+  const field = $('copy-text');
+  try {
+    await navigator.clipboard.writeText(field.value);
+    $('copy-status').textContent = 'コピーしました。LINEなどに貼り付けられます。';
+  } catch {
+    field.hidden = false;
+    field.select();
+    $('copy-status').textContent = '表示された精算結果をコピーしてください。';
+  }
+};
+$('share').onclick = async () => {
+  try {
+    await navigator.clipboard.writeText(location.href);
+    $('sync').textContent = 'リンクをコピーしました。参加メンバーに送ってください。';
+  } catch {
+    $('link').value = location.href;
+    $('link').hidden = false;
+    $('link').select();
+  }
+};
+$('refresh').onclick = refresh;
+window.addEventListener('hashchange', () => location.reload());
+resetForm();
+render();
+refresh();
+</script></body></html>
