@@ -3,7 +3,7 @@
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>キャンプ割り勘</title>
 <style>
 *{box-sizing:border-box}body{margin:0;background:#f2f4ee;color:#1a3027;font:16px/1.55 system-ui,sans-serif}header{background:#193a30;color:white;padding:32px 20px 50px}header div,main{max-width:630px;margin:auto}h1{margin:0;font-size:2rem}header p{margin:6px 0 0;color:#d7e6d8}main{padding:0 14px 40px;margin-top:-26px}section{background:#fff;border:1px solid #d9e2d8;border-radius:17px;padding:17px;margin-bottom:12px}h2{font-size:1.12rem;margin:0 0 12px}.total{background:#dcebbf;display:flex;justify-content:space-between;align-items:center}.total b{font-size:1.75rem}form{margin:0}input,select,button,textarea{font:inherit;border-radius:9px;border:1px solid #9baea3;min-height:44px;padding:8px 10px;color:inherit;background:white}input:not([type=checkbox]),select,textarea{width:100%;min-width:0}button{cursor:pointer;font-weight:650}button.primary{background:#235442;color:white;border-color:#235442}button:disabled{opacity:.55;cursor:default}.row{display:flex;gap:8px;align-items:center}.row button{flex-shrink:0}.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}.full{grid-column:1/-1}.items{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}.person{background:#edf4e7;padding-left:10px;border-radius:9px;display:flex;align-items:center;gap:6px}.person button{background:transparent;border:0}.list{padding:0;margin:0;list-style:none}.list li{border-top:1px solid #e1e9e1;padding:9px 0;overflow-wrap:anywhere}.entry{display:flex;align-items:center;justify-content:space-between;gap:8px}small,.hint{font-size:.88rem;color:#4b6257}.hint{margin:8px 0}.money{white-space:nowrap}.payments b{color:#235442}fieldset{border:1px solid #c7d6ca;border-radius:9px;margin:0;padding:4px 10px 8px}fieldset label{display:inline-flex;align-items:center;gap:5px;margin-right:12px;min-height:40px}input[type=checkbox]{min-height:0;width:19px;height:19px;accent-color:#235442}#notice{margin:0;color:#8b361e}textarea{margin-top:8px}button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid #75954a;outline-offset:2px}
-</style></head>
+.adjustment{margin-top:6px}.adjustment summary{cursor:pointer;color:#235442;font-size:.9rem;padding:6px 0}.adjustment form{display:grid;gap:6px;margin:4px 0}.adjustment .hint{margin:0}.adjustment .row{flex-wrap:wrap}.adjustment input{max-width:11rem}</style></head>
 <body><header><div><h1>キャンプ割り勘</h1><p>立て替えをまとめて、帰る前に精算。</p></div></header>
 <main><section><h2>キャンプの共有リンク</h2><div class="row"><button id="share">リンクをコピー</button><button id="refresh">一覧を更新</button></div><p id="sync" class="hint" role="status"></p><input id="link" readonly hidden aria-label="共有リンク"></section>
 <section class="total"><span>立て替え合計</span><b id="total">¥0</b></section>
@@ -51,6 +51,7 @@ function lock(value) {
   $('expense-form').inert = !enabled;
   $('people').inert = !enabled;
   $('expenses').inert = !enabled;
+  $('payments').inert = !enabled;
   $('refresh').disabled = busy;
 }
 async function refresh() {
@@ -172,6 +173,52 @@ function edit(expense) {
   choices(expense.participants, expense.payer);
   $('form-title').scrollIntoView({block: 'center'});
 }
+function paymentKey({from, to, amount}) {
+  return [from, to, amount].join(':');
+}
+function adjustedAmount(adjustments, payment) {
+  const value = adjustments?.[paymentKey(payment)];
+  return Number.isSafeInteger(value) && value >= 0 && value < payment.amount ? value : payment.amount;
+}
+function adjustmentControl(payment, payable) {
+  const details = node('details');
+  details.className = 'adjustment';
+  details.append(node('summary', payable < payment.amount ? '免除額を変更' : '端数を免除'));
+  const form = node('form');
+  const label = node('label', '実際に払う金額（円）');
+  const input = node('input');
+  input.type = 'number';
+  input.inputMode = 'numeric';
+  input.min = 0;
+  input.max = payment.amount;
+  input.step = 1;
+  input.value = payable;
+  input.required = true;
+  label.append(input);
+  const buttons = node('div');
+  buttons.className = 'row';
+  const save = node('button', '反映');
+  save.type = 'submit';
+  buttons.append(save);
+  const apply = value => {
+    const key = paymentKey(payment);
+    const previous = state.paymentAdjustments ?? {};
+    state.paymentAdjustments = {...previous};
+    if (value === payment.amount) delete state.paymentAdjustments[key];
+    else state.paymentAdjustments[key] = value;
+    persist();
+  };
+  if (payable < payment.amount) buttons.append(action('元の金額に戻す', () => apply(payment.amount)));
+  form.append(node('p', name(payment.to) + 'さんが了承した金額を入力してください。'), label, buttons);
+  form.firstChild.className = 'hint';
+  form.onsubmit = event => {
+    event.preventDefault();
+    const value = input.valueAsNumber;
+    if (Number.isSafeInteger(value) && value >= 0 && value <= payment.amount) apply(value);
+  };
+  details.append(form);
+  return details;
+}
 function render() {
   $('save').disabled = !state.members.length;
   $('people').replaceChildren();
@@ -202,6 +249,7 @@ function render() {
     buttons.append(action('編集', () => edit(expense)), action('削除', () => {
       if (!confirm('この立て替えを削除しますか？')) return;
       state.expenses = state.expenses.filter(item => item.id !== expense.id);
+      delete state.paymentAdjustments;
       persist(() => { if (editing === expense.id) resetForm(); });
     }));
     row.append(title, buttons);
@@ -212,13 +260,18 @@ function render() {
   $('total').textContent = yen(total);
   const payments = calculate(state.members, state.expenses);
   $('summary').textContent = total ? (payments.length ? '対象者で均等割り。1円の端数は支払った人を優先し、残りはメンバーの登録順で配分します。' : '追加の支払いはありません。') : '立て替えを登録すると、誰が誰へ払うか表示されます。';
+  if (payments.length) $('summary').textContent += ' 立て替えの登録・編集・削除をすると、免除額はリセットされます。';
   $('payments').replaceChildren();
   const lines = [];
-  for (const {from, to, amount} of payments) {
+  for (const payment of payments) {
+    const {from, to, amount} = payment;
+    const payable = adjustedAmount(state.paymentAdjustments, payment);
     const item = node('li', name(from) + ' → ' + name(to) + '　');
-    item.append(node('b', yen(amount)));
-    $('payments').append(item);
+    item.append(node('b', payable ? yen(payable) : '支払い不要'));
+    if (payable < amount) item.append(node('small', '（元の精算 ' + yen(amount) + '／' + yen(amount - payable) + '免除）'));
     lines.push(item.textContent);
+    item.append(adjustmentControl(payment, payable));
+    $('payments').append(item);
   }
   $('copy').disabled = !total;
   $('copy-text').hidden = true;
@@ -257,6 +310,7 @@ $('expense-form').onsubmit = event => {
   const expense = {id: editing ?? state.nextId++, payer, amount, participants, note: $('note').value.trim()};
   if (editing === null) state.expenses.push(expense);
   else state.expenses = state.expenses.map(item => item.id === editing ? expense : item);
+  delete state.paymentAdjustments;
   persist(resetForm);
 };
 $('cancel').onclick = resetForm;
